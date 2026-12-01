@@ -208,8 +208,6 @@ class FPLAutomation:
                 if not email_input:
                     logger.error("Failed to find email field")
                     self.failure_reason = "The current Premier League login page did not expose its email field."
-                    # Take screenshot for debugging
-                    await page.screenshot(path="email_fail.png")
                     return None
 
                 # Password
@@ -282,7 +280,7 @@ class FPLAutomation:
                 return None
 
             except Exception as e:
-                logger.error(f"Auth Critical Error: {e}")
+                logger.error("Authentication browser failed (%s).", type(e).__name__)
                 self.failure_reason = "The local authentication browser could not complete the FPL login flow."
                 return None
             finally:

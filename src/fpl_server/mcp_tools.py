@@ -1,12 +1,16 @@
 import os
+import time
 import uuid
 from datetime import datetime
+
+import httpx
 
 from mcp.server.fastmcp import FastMCP
 
 from .models import TransferPayload
 from .rotowire_scraper import RotoWireLineupScraper
 from .state import store
+from .saved_login import CredentialsFileError, SavedLoginCoordinator
 
 # Define the server
 mcp = FastMCP(
@@ -18,6 +22,46 @@ BASE_URL = os.environ.get("FPL_AUTH_BASE_URL", "http://127.0.0.1:8020")
 
 # Global session tracking - stores the active session after login
 _active_session_id: str | None = None
+_saved_login = SavedLoginCoordinator(store)
+# FPL tokens expire after some hours. A session is re-checked against an
+# authenticated endpoint at most this often, and dropped when FPL refuses it.
+SESSION_CHECK_SECONDS = 600.0
+_session_checked_at = 0.0
+
+
+def _session_expired(error: Exception) -> bool:
+    return (
+        isinstance(error, httpx.HTTPStatusError)
+        and error.response.status_code in {401, 403}
+    )
+
+
+def _drop_expired_session() -> None:
+    """Forget a refused session and start one saved-file sign-in in the background."""
+    global _active_session_id, _session_checked_at
+    _active_session_id = None
+    _session_checked_at = 0.0
+    _saved_login.forget_session()
+    try:
+        _saved_login.start()
+    except CredentialsFileError:
+        pass  # Manual sign-in remains available.
+
+
+async def _session_still_valid(client) -> bool:
+    global _session_checked_at
+    if time.monotonic() - _session_checked_at < SESSION_CHECK_SECONDS:
+        return True
+    entry_id = store.get_user_entry_id(client)
+    if entry_id:
+        try:
+            await client.get_my_team(entry_id)
+        except Exception as error:  # noqa: BLE001 - only an auth refusal ends the session
+            if _session_expired(error):
+                return False
+            return True  # A network fault says nothing about the token.
+    _session_checked_at = time.monotonic()
+    return True
 
 
 def _optional_int(value: object) -> int | None:
@@ -81,8 +125,14 @@ def _get_client():
 @mcp.tool()
 async def begin_web_login() -> dict:
     """Start the local browser login flow and return a structured URL for an app client."""
-    request_id = str(uuid.uuid4())
-    store.create_login_request(request_id)
+    try:
+        request_id = _saved_login.start()
+    except CredentialsFileError:
+        # Keep the ordinary form usable even when the optional file is invalid.
+        request_id = None
+    if request_id is None:
+        request_id = str(uuid.uuid4())
+        store.create_login_request(request_id)
     return {
         "status": "pending",
         "request_id": request_id,
@@ -115,9 +165,22 @@ async def poll_web_login(request_id: str) -> dict:
 
 @mcp.tool()
 async def get_auth_status() -> dict:
-    """Return lightweight local authentication state without making an FPL request."""
+    """Return local auth state; optionally start one saved-file login in the background."""
+    global _active_session_id
     client = _get_client()
     if not client:
+        saved_session = _saved_login.completed_session_id()
+        if saved_session:
+            _active_session_id = saved_session
+            client = _get_client()
+    if client and not await _session_still_valid(client):
+        _drop_expired_session()
+        return {"status": "not_authenticated", "entry_id": None}
+    if not client:
+        try:
+            _saved_login.start()
+        except CredentialsFileError:
+            pass  # No secret-bearing parse errors; manual sign-in remains available.
         return {"status": "not_authenticated", "entry_id": None}
     player = (client.user_info or {}).get("player", {})
     return {
@@ -172,7 +235,13 @@ async def get_manager_snapshot() -> dict:
     entry_id = store.get_user_entry_id(client)
     if not entry_id:
         return {"status": "entry_unavailable"}
-    my_team = await client.get_my_team(entry_id)
+    try:
+        my_team = await client.get_my_team(entry_id)
+    except httpx.HTTPStatusError as error:
+        if not _session_expired(error):
+            raise
+        _drop_expired_session()
+        return {"status": "not_authenticated", "reason": "session_expired"}
     players = await client.get_players()
     player_map = {player.id: player for player in players}
     picks = []
@@ -201,10 +270,17 @@ async def get_manager_snapshot() -> dict:
     transfers = my_team.get("transfers") or {}
     transfer_limit = _optional_int(transfers.get("limit"))
     transfers_made = _optional_int(transfers.get("made"))
+    transfer_cost_per_additional = _optional_int(transfers.get("cost"))
     free_transfers = (
         None
         if transfer_limit is None
         else max(0, transfer_limit - (transfers_made or 0))
+    )
+    committed_points_cost = (
+        None
+        if transfer_limit is None or transfer_cost_per_additional is None
+        else max(0, (transfers_made or 0) - transfer_limit)
+        * transfer_cost_per_additional
     )
     return {
         "status": "connected",
@@ -214,7 +290,14 @@ async def get_manager_snapshot() -> dict:
         "bank": _optional_int(transfers.get("bank")),
         "squad_value": _optional_int(transfers.get("value")),
         "free_transfers": free_transfers,
-        "transfer_cost": _optional_int(transfers.get("cost")),
+        # ``transfers.cost`` is the tariff per paid transfer, not points already
+        # committed by this manager. Keep the application-facing legacy key but
+        # give it the committed-points meaning expected by the decision engine.
+        "transfer_cost": committed_points_cost,
+        "transfer_cost_per_additional": transfer_cost_per_additional,
+        "transfer_limit": transfer_limit,
+        "transfers_made": transfers_made,
+        "transfer_accounting_version": 2,
         "chips": my_team.get("chips") or [],
     }
 

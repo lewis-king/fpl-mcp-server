@@ -84,7 +84,48 @@ class ManagerSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(snapshot["squad_value"])
         self.assertIsNone(snapshot["free_transfers"])
         self.assertIsNone(snapshot["transfer_cost"])
+        self.assertIsNone(snapshot["transfer_cost_per_additional"])
+        self.assertIsNone(snapshot["transfer_limit"])
+        self.assertIsNone(snapshot["transfers_made"])
+        self.assertEqual(snapshot["transfer_accounting_version"], 2)
         self.assertEqual(snapshot["chips"], [])
+
+    async def test_transfer_tariff_is_not_reported_as_committed_points(self) -> None:
+        client = _PreseasonClient()
+        original = client.get_my_team
+
+        async def current_team(entry_id: int) -> dict:
+            payload = await original(entry_id)
+            payload["transfers"] = {
+                "bank": 10,
+                "value": 1005,
+                "limit": 2,
+                "made": 0,
+                "cost": 4,
+            }
+            return payload
+
+        client.get_my_team = current_team
+        session_id = "current-transfer-accounting-regression"
+        previous_active_session_id = mcp_tools._active_session_id
+        previous_client = store.active_sessions.get(session_id)
+        store.active_sessions[session_id] = client
+        mcp_tools._active_session_id = session_id
+
+        try:
+            snapshot = await mcp_tools.get_manager_snapshot()
+        finally:
+            mcp_tools._active_session_id = previous_active_session_id
+            if previous_client is None:
+                store.active_sessions.pop(session_id, None)
+            else:
+                store.active_sessions[session_id] = previous_client
+
+        self.assertEqual(snapshot["free_transfers"], 2)
+        self.assertEqual(snapshot["transfer_cost"], 0)
+        self.assertEqual(snapshot["transfer_cost_per_additional"], 4)
+        self.assertEqual(snapshot["transfer_limit"], 2)
+        self.assertEqual(snapshot["transfers_made"], 0)
 
     async def test_authenticated_schema_diagnostic_is_redacted(self) -> None:
         session_id = "schema-diagnostic-regression"

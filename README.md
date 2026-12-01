@@ -1,5 +1,28 @@
 # 🏆 FPL MCP Server - Your AI-Powered Fantasy Premier League Assistant
 
+## Optional local saved login (single user)
+
+The local FPLAgent app can sign in without retyping credentials. Create an owner-only
+`.local/fpl-credentials.json` in this repository with `email` and `password` string fields.
+Use directory permissions `700` and file permissions `600`; `.local/` and its editor backups
+are Git-ignored. Missing/empty files preserve manual login. The MCP authentication-status check
+starts one background browser login, and simultaneous requests share it. Credentials are read
+inside MCP only, never returned to the app or an LLM. A usable FPL `/me` response is required.
+
+This is **plaintext storage**, readable by your Linux account/root/backups, not encryption or a
+multi-user secret vault. Do not paste its contents into chat or logs. Symlinks, unsafe permissions,
+wrong ownership and invalid JSON are refused. Failed automatic attempts pause until the file is
+edited; verification challenges may still need manual attention. An existing expired session may
+need reconnecting, which can also use the file. Removing the file disables future automatic login,
+not an already active in-memory session. `FPL_CREDENTIALS_FILE` may override the path.
+
+```json
+{"email": "", "password": ""}
+```
+
+Keep JSON escaping valid for quotes and backslashes in the password. Do not place real credentials
+in this README or any tracked template.
+
 > Control your Fantasy Premier League team with your favourite LLM to help inform your decisions and gain more contextual insights based for your team
 
 

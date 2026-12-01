@@ -118,7 +118,10 @@ async def auth_service_home():
 
 @app.get("/login/{request_id}", response_class=HTMLResponse)
 async def login_page(request_id: str, request: Request):
-    store.create_login_request(request_id)
+    # Rendering the embedded page must not reset an in-flight or completed
+    # saved-credential request that the MCP event loop already owns.
+    if request_id not in store.pending_logins:
+        store.create_login_request(request_id)
     page = LOGIN_HTML.replace("{request_id}", request_id)
     if request.query_params.get("embed") == "1":
         page = page.replace("<body>", '<body class="embedded">', 1)
